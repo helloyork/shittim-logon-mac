@@ -29,6 +29,15 @@ namespace macconfig {
 
 inline std::string B(bool v) { return v ? "true" : "false"; }
 inline std::string N(int v) { return std::to_string(v); }
+inline std::string DefaultScenesFor(scenes::TimeOfDay when) {
+    std::string out;
+    for (const scenes::Entryv &e : scenes::Table()) {
+        if (e.when != when) continue;
+        if (!out.empty()) out += ",";
+        out += e.name;
+    }
+    return out;
+}
 
 // In the order a new file has them; an older file gets the ones it lacks in this order,
 // in front of its first period.
@@ -44,6 +53,45 @@ inline const std::vector<std::pair<std::string, std::string>> &Blocks() {
           "# （可随外观或时间变化的动态壁纸）时不进行替换，以免恢复后丢失其外观设置。\n"
           "# 可选值：true / false。默认：false\n"
           "experimental_lock_wallpaper=false\n" },
+        { "unlock_animation",
+          "\n"
+          "# 解锁过渡动画。\n"
+          "#\n"
+          "#   splash  解锁瞬间播放什亭之匣接入过场，随三角网格渐隐揭示桌面（默认）。\n"
+          "#   flash   解锁瞬间角色化作光效与三角粒子消散；直接解锁时房间柔焦淡出。\n"
+          "#   off     关闭解锁过渡，解锁后立即隐藏覆盖层。\n"
+          "unlock_animation=splash\n" },
+        { "scene_schedule",
+          "\n"
+          "# ---- 场景切换 -------------------------------------------------------\n"
+          "\n"
+          "# 场景与时段曲目的切换方式。\n"
+          "#\n"
+          "#   periods     按下方时段切换（默认）。\n"
+          "#   appearance  跟随 macOS 的浅色 / 深色外观切换；系统外观设为「自动」时随\n"
+          "#               日出日落切换。使用下方 appearance_light_* 与 appearance_dark_*\n"
+          "#               配置，原有自定义时段保留。\n"
+          "scene_schedule=periods\n" },
+        { "appearance_light_scenes",
+          "\n"
+          "# 浅色外观下启用的场景，以英文逗号分隔。仅在 scene_schedule=appearance 时生效。\n"
+          "# 留空时改用深色外观的场景；两者均为空时使用 night_1。\n"
+          "appearance_light_scenes=" + DefaultScenesFor(scenes::TimeOfDay::Day) + "\n" },
+        { "appearance_dark_scenes",
+          "\n"
+          "# 深色外观下启用的场景，以英文逗号分隔。仅在 scene_schedule=appearance 时生效。\n"
+          "# 留空时改用浅色外观的场景；两者均为空时使用 night_1。\n"
+          "appearance_dark_scenes=" + DefaultScenesFor(scenes::TimeOfDay::Night) + "\n" },
+        { "appearance_light_music",
+          "\n"
+          "# 浅色外观下使用的背景音乐曲目，以英文逗号分隔；留空时使用默认曲目（bgm_track）。\n"
+          "# 仅在 scene_schedule=appearance 时生效。\n"
+          "appearance_light_music=\n" },
+        { "appearance_dark_music",
+          "\n"
+          "# 深色外观下使用的背景音乐曲目，以英文逗号分隔；留空时使用默认曲目（bgm_track）。\n"
+          "# 仅在 scene_schedule=appearance 时生效。\n"
+          "appearance_dark_music=\n" },
 
         // ---- 时钟
         { "clock_language",

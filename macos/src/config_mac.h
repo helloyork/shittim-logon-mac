@@ -18,6 +18,7 @@
 
 #pragma once
 
+#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 
 #include "../../render/src/scenes.h"
@@ -31,11 +32,31 @@
 
 namespace macconfig {
 
+enum class SceneSchedule {
+    Periods,
+    Appearance,
+};
+
+enum class UnlockAnimation {
+    Off,
+    Flash,
+    Splash,
+};
+
+struct AppearanceSlot {
+    std::vector<std::string> scenes;
+    std::string music;
+};
+
 struct Settings {
     // EXPERIMENTAL, off by default. While the screen is locked the desktop picture is
     // the scene's empty room, so the password screen shows the same room the overlay
     // fades out of. See macos/README.md for what it costs.
     bool lockWallpaper = false;
+    UnlockAnimation unlockAnimation = UnlockAnimation::Splash;
+    SceneSchedule sceneSchedule = SceneSchedule::Periods;
+    AppearanceSlot lightAppearance;
+    AppearanceSlot darkAppearance;
     // Everything else the file says, read by the Windows parser itself
     // (scenes::ParseSettings), so `bgm`, `bgm_volume`, `bgm_duck` and `bgm_track` take
     // the values and fall back to the defaults exactly as scenes.txt does. Settings the
@@ -44,6 +65,61 @@ struct Settings {
     // The day's periods and the scenes each one offers.
     std::vector<scenes::Period> periods;
 };
+
+inline SceneSchedule ParseSceneSchedule(const std::string &v, SceneSchedule def = SceneSchedule::Periods) {
+    if (v == "appearance" || v == "system") return SceneSchedule::Appearance;
+    if (v == "periods" || v == "time" || v == "schedule") return SceneSchedule::Periods;
+    return def;
+}
+inline const char *SceneScheduleText(SceneSchedule m) {
+    return m == SceneSchedule::Appearance ? "appearance" : "periods";
+}
+
+inline UnlockAnimation ParseUnlockAnimation(const std::string &v, UnlockAnimation def = UnlockAnimation::Splash) {
+    if (v == "off" || v == "none" || v == "false" || v == "0") return UnlockAnimation::Off;
+    if (v == "flash" || v == "dissolve") return UnlockAnimation::Flash;
+    if (v == "splash" || v == "shittim") return UnlockAnimation::Splash;
+    return def;
+}
+inline const char *UnlockAnimationText(UnlockAnimation m) {
+    switch (m) {
+    case UnlockAnimation::Off: return "off";
+    case UnlockAnimation::Flash: return "flash";
+    case UnlockAnimation::Splash: return "splash";
+    }
+    return "splash";
+}
+
+inline std::vector<std::string> ParseSceneList(const std::string &v) {
+    std::vector<std::string> out;
+    for (const std::string &item : scenes::TrackList(v)) {
+        if (std::find(out.begin(), out.end(), item) == out.end()) out.push_back(item);
+    }
+    return out;
+}
+inline std::string JoinSceneList(const std::vector<std::string> &names) {
+    return scenes::JoinTracks(names);
+}
+
+inline bool SystemIsDark() {
+    if (const char *e = getenv("SHITTIM_APPEARANCE"); e && *e) {
+        std::string s = scenes::trim(e);
+        for (char &c : s) c = (char)std::tolower((unsigned char)c);
+        if (s == "dark") return true;
+        if (s == "light") return false;
+    }
+    CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    CFPropertyListRef val = CFPreferencesCopyValue(CFSTR("AppleInterfaceStyle"), kCFPreferencesAnyApplication,
+                                                   kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    bool dark = false;
+    if (val) {
+        if (CFGetTypeID(val) == CFStringGetTypeID()) {
+            dark = CFStringCompare((CFStringRef)val, CFSTR("Dark"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
+        }
+        CFRelease(val);
+    }
+    return dark;
+}
 
 // SHITTIM_SETTINGS_DIR moves the whole directory -- for the settings app's offscreen
 // screenshots, which must never touch the person's own file (a Windows test
@@ -93,6 +169,33 @@ inline bool ParseBool(const std::string &v, bool def) {
     return def;
 }
 
+inline void ParseMacSettings(const std::string &text, Settings &s) {
+    std::string line;
+    for (size_t i = 0; i <= text.size(); i++) {
+        if (i != text.size() && text[i] != '\n') { line.push_back(text[i]); continue; }
+        const std::string t = scenes::trim(line);
+        line.clear();
+        if (t.empty() || t[0] == '#') continue;
+        if (scenes::ParsePeriodHead(t, nullptr, nullptr)) continue;
+        const size_t eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = scenes::trim(t.substr(0, eq));
+        for (char &c : k) c = (char)std::tolower((unsigned char)c);
+        const std::string rawVal = scenes::trim(t.substr(eq + 1));
+        std::string lowVal = rawVal;
+        for (char &c : lowVal) c = (char)std::tolower((unsigned char)c);
+        if (k == "experimental_lock_wallpaper") s.lockWallpaper = ParseBool(lowVal, s.lockWallpaper);
+        else if (k == "unlock_animation") s.unlockAnimation = ParseUnlockAnimation(lowVal, s.unlockAnimation);
+        else if (k == "scene_schedule") s.sceneSchedule = ParseSceneSchedule(lowVal, s.sceneSchedule);
+        else if (k == "appearance_light_scenes") s.lightAppearance.scenes = ParseSceneList(rawVal);
+        else if (k == "appearance_dark_scenes") s.darkAppearance.scenes = ParseSceneList(rawVal);
+        else if (k == "appearance_light_music")
+            s.lightAppearance.music = rawVal.empty() ? std::string() : scenes::ParseBgmTracks(rawVal, std::string());
+        else if (k == "appearance_dark_music")
+            s.darkAppearance.music = rawVal.empty() ? std::string() : scenes::ParseBgmTracks(rawVal, std::string());
+    }
+}
+
 inline Settings Load(void (*log)(const wchar_t *, ...)) {
     Settings s;
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -118,10 +221,8 @@ inline Settings Load(void (*log)(const wchar_t *, ...)) {
         const size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         std::string k = scenes::trim(line.substr(0, eq));
-        std::string v = scenes::trim(line.substr(eq + 1));
-        for (char &c : v) c = (char)std::tolower((unsigned char)c);
+        for (char &c : k) c = (char)std::tolower((unsigned char)c);
         keys.insert(k);
-        if (k == "experimental_lock_wallpaper") s.lockWallpaper = ParseBool(v, s.lockWallpaper);
     }
 
     // The paragraphs of the keys an older file does not set (defaults_mac.h), in front
@@ -156,11 +257,14 @@ inline Settings Load(void (*log)(const wchar_t *, ...)) {
         text = [NSString stringWithUTF8String:body.c_str()];
     }
 
+    ParseMacSettings(text.UTF8String, s);
     s.set = scenes::ParseSettings(text.UTF8String);
     s.periods = scenes::ParsePeriods(text.UTF8String);
-    if (log) log(L"config: experimental_lock_wallpaper=%hs bgm=%hs volume %d duck %d track '%hs', %d period(s)",
-                 s.lockWallpaper ? "true" : "false", s.set.bgm ? "true" : "false", s.set.bgmVolume,
-                 s.set.bgmDuck, s.set.bgmTrack.c_str(), (int)s.periods.size());
+    if (log) log(L"config: schedule=%hs unlock_animation=%hs experimental_lock_wallpaper=%hs bgm=%hs volume %d duck %d track '%hs', %d period(s)",
+                 SceneScheduleText(s.sceneSchedule), UnlockAnimationText(s.unlockAnimation),
+                 s.lockWallpaper ? "true" : "false",
+                 s.set.bgm ? "true" : "false", s.set.bgmVolume, s.set.bgmDuck, s.set.bgmTrack.c_str(),
+                 (int)s.periods.size());
     return s;
 }
 
@@ -210,10 +314,37 @@ inline const scenes::Resolved &ChooseScene(const std::vector<scenes::Resolved> &
     return active[pool[arc4random_uniform((uint32_t)pool.size())]];
 }
 
-// sceneconfig::ActiveInPeriodsNow. The Mac file always has periods (Load appends the
-// factory ones to a file without), so ActiveNow's period-less branch is never reached.
+inline std::vector<scenes::Resolved> ResolveAppearanceSlot(const AppearanceSlot &slot,
+                                                         std::vector<std::string> *rejected) {
+    std::vector<scenes::Resolved> out;
+    for (const std::string &name : slot.scenes) {
+        const scenes::Resolved r = scenes::Resolve(name);
+        if (r.ok) {
+            bool seen = false;
+            for (const scenes::Resolved &x : out) seen = seen || x.name == r.name;
+            if (!seen) out.push_back(r);
+        } else if (rejected && std::find(rejected->begin(), rejected->end(), name) == rejected->end()) {
+            rejected->push_back(name);
+        }
+    }
+    return out;
+}
+
+// sceneconfig::ActiveInPeriodsNow, extended with `scene_schedule=appearance` (follow macOS
+// Light/Dark appearance; when Light/Dark has no valid scenes, falls back to the other).
 inline std::vector<scenes::Resolved> ActiveNow(const Settings &s, std::vector<std::string> *rejected,
                                                void (*log)(const wchar_t *, ...)) {
+    if (s.sceneSchedule == SceneSchedule::Appearance) {
+        const bool dark = SystemIsDark();
+        const AppearanceSlot &primary = dark ? s.darkAppearance : s.lightAppearance;
+        const AppearanceSlot &other = dark ? s.lightAppearance : s.darkAppearance;
+        std::vector<scenes::Resolved> mine = ResolveAppearanceSlot(primary, rejected);
+        if (!mine.empty()) return mine;
+        if (log && !primary.scenes.empty())
+            log(L"scenes: every scene switched on for %hs appearance is one this build does not have -- "
+                L"choosing from the other appearance's instead", dark ? "dark" : "light");
+        return ResolveAppearanceSlot(other, rejected);
+    }
     {
         size_t a = 0, b = 0;
         if (log && scenes::PeriodsCollide(s.periods, &a, &b))
@@ -231,8 +362,12 @@ inline std::vector<scenes::Resolved> ActiveNow(const Settings &s, std::vector<st
     return out;
 }
 
-// sceneconfig::MusicFor / MusicNow: the period's own track, or the file's `bgm_track`.
+// sceneconfig::MusicFor / MusicNow: the active slot's own track, or the file's `bgm_track`.
 inline std::string MusicNow(const Settings &s) {
+    if (s.sceneSchedule == SceneSchedule::Appearance) {
+        const AppearanceSlot &slot = SystemIsDark() ? s.darkAppearance : s.lightAppearance;
+        return slot.music.empty() ? s.set.bgmTrack : slot.music;
+    }
     const int at = s.periods.empty() ? -1 : scenes::PeriodAt(s.periods, MinuteNow());
     if (at < 0 || (size_t)at >= s.periods.size() || s.periods[(size_t)at].music.empty())
         return s.set.bgmTrack;

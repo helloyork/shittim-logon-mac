@@ -65,7 +65,8 @@ enum Overlay {
     static let registeredBuildKey = "registeredBuild"
     static var build: String { Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "" }
 
-    /// onoff.h --enable. The sentence for the note; `ok` false when it did not happen.
+    /// onoff.h --enable, non-blocking (enableAsync): the sentence for the note; `ok` false
+    /// when it did not happen.
     ///
     /// Measured 2026-11-20 (a first install: the overlay never appeared).
     /// launchd starts a login item against the code requirement taken when it was
@@ -79,65 +80,158 @@ enum Overlay {
     ///     and the next one started it.
     /// Another registration 5 s after such a failure failed too; one 30 s later started it,
     /// so launchd renews the requirement on its own some seconds after the failed spawn.
-    /// So: unregister and wait, register, and if no overlay is running five seconds later,
-    /// wait and do it again -- after 10 s, then after 15 s.
-    static func enable() -> (ok: Bool, text: String) {
-        if let p = placementProblem { return (false, p) }
-        try? FileManager.default.removeItem(atPath: rescueMarker)
-        releaseHelper()
-        let pauses: [Double] = [0, 10, 15]   // before each attempt after the first
-        for (attempt, pause) in pauses.enumerated() {
-            if pause > 0 { RunLoop.current.run(until: Date().addingTimeInterval(pause)) }
-            if service.status == .enabled || service.status == .requiresApproval { unregisterAndWait() }
-            do {
-                try service.register()
-            } catch {
-                if service.status != .requiresApproval {
-                    NSLog("Shittim Logon: register failed: \(error)")
-                    return (false, T("启用失败：%s", error.localizedDescription))
+    ///
+    /// Measured 2026-11-30 (one run each, another build's signature over a live
+    /// registration, `--login-item enable`): the first registration failed the same way
+    /// (`needs LWCR update`, EX_CONFIG) and launchd started the overlay by itself ~1.4 s
+    /// later, inside the 2 s wait below -- 6.1 s in all; with 10 s between registrations
+    /// instead, the same case took 16 s. So the waits are short and watch for the overlay,
+    /// and a registration is made again only when a wait ends without it.
+    static private(set) var inFlight = false
+
+    struct LaunchdInfo {
+        let needsLwcr: Bool
+        let state: String
+        let lastExit: String
+    }
+
+    static func parseLaunchctlOutput(_ output: String) -> LaunchdInfo {
+        let needsLwcr = output.range(of: "needs LWCR update", options: .caseInsensitive) != nil
+        var state = "unknown"
+        var lastExit = "unknown"
+        for raw in output.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("state = ") {
+                state = String(line.dropFirst("state = ".count))
+            } else if line.hasPrefix("last exit code = ") {
+                lastExit = String(line.dropFirst("last exit code = ".count))
+            }
+        }
+        return LaunchdInfo(needsLwcr: needsLwcr, state: state, lastExit: lastExit)
+    }
+
+    static func runToolAsync(_ launchPath: String, args: [String], timeout: Double = 3.0,
+                             completion: @escaping (Int32, String) -> Void) {
+        DispatchQueue.global(qos: .utility).async {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: launchPath)
+            proc.arguments = args
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            let gate = DispatchQueue(label: "local.shittim.tool.\(UUID().uuidString)")
+            var finished = false
+            func deliver(_ status: Int32, _ text: String) {
+                gate.sync {
+                    if finished { return }
+                    finished = true
+                    DispatchQueue.main.async { completion(status, text) }
                 }
             }
-            if service.status == .requiresApproval {
-                SMAppService.openSystemSettingsLoginItems()
-                return (false, T("需要在「系统设置」的「登录项」中允许 Shittim Logon"))
+            do {
+                try proc.run()
+            } catch {
+                deliver(-1, "")
+                return
             }
-            if waitForOverlay(seconds: 5) { break }
-            NSLog("Shittim Logon: registered, but launchd did not start the overlay (attempt \(attempt + 1))")
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + timeout)
+            timer.setEventHandler {
+                if proc.isRunning { proc.terminate() }
+                deliver(-1, "")
+            }
+            timer.resume()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            timer.cancel()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            deliver(proc.terminationStatus, text)
         }
-        UserDefaults.standard.set(build, forKey: registeredBuildKey)
-        if !running { return (false, T("已启用，但锁屏程序未能启动；请停用后重新启用，或导出日志反馈")) }
-        return (true, T("已启用，按 Control + Command + Q 锁定屏幕即可查看"))
     }
 
-    /// unregister(), and back only once it has finished (or ten seconds have passed).
-    static func unregisterAndWait() {
-        var done = false
-        service.unregister { _ in DispatchQueue.main.async { done = true } }
-        let until = Date().addingTimeInterval(10)
-        while Date() < until && (!done || service.status == .enabled) {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    static func inspectLaunchdAsync(completion: @escaping (LaunchdInfo?) -> Void) {
+        let target = "gui/\(getuid())/\(bundleId)"
+        runToolAsync("/bin/launchctl", args: ["print", target]) { status, out in
+            if status != 0 && out.isEmpty {
+                completion(nil)
+            } else {
+                completion(parseLaunchctlOutput(out))
+            }
         }
-        stopRunning()
     }
 
-    static func waitForOverlay(seconds: Double) -> Bool {
-        let until = Date().addingTimeInterval(seconds)
-        while Date() < until && !running { RunLoop.current.run(until: Date().addingTimeInterval(0.2)) }
-        return running
+    static func kickstartLaunchdAsync(completion: @escaping (Bool) -> Void) {
+        let target = "gui/\(getuid())/\(bundleId)"
+        runToolAsync("/bin/launchctl", args: ["kickstart", target]) { status, _ in
+            completion(status == 0)
+        }
+    }
+
+    static func pollUntil(seconds: Double, interval: Double, predicate: @escaping () -> Bool,
+                          completion: @escaping (Bool) -> Void) {
+        let deadline = Date().addingTimeInterval(max(0, seconds))
+        func step() {
+            if predicate() {
+                completion(true)
+                return
+            }
+            if Date() >= deadline {
+                completion(false)
+                return
+            }
+            let wait = max(0.01, min(interval, deadline.timeIntervalSinceNow))
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { step() }
+        }
+        DispatchQueue.main.async { step() }
+    }
+
+    static func waitForOverlayAsync(seconds: Double, completion: @escaping (Bool) -> Void) {
+        pollUntil(seconds: seconds, interval: 0.15, predicate: { running }, completion: completion)
+    }
+
+    static func stopRunningAsync(completion: @escaping () -> Void) {
+        DispatchQueue.main.async {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+            if apps.isEmpty { completion(); return }
+            apps.forEach { $0.terminate() }
+            pollUntil(seconds: 3.0, interval: 0.1, predicate: {
+                apps.allSatisfy { $0.isTerminated }
+            }) { _ in
+                apps.filter { !$0.isTerminated }.forEach { $0.forceTerminate() }
+                completion()
+            }
+        }
+    }
+
+    static func unregisterAsync(completion: @escaping () -> Void) {
+        DispatchQueue.main.async {
+            var done = false
+            service.unregister { _ in DispatchQueue.main.async { done = true } }
+            pollUntil(seconds: 8.0, interval: 0.1, predicate: {
+                done && service.status != .enabled
+            }) { _ in
+                stopRunningAsync(completion: completion)
+            }
+        }
     }
 
     /// The app is not signed with a Developer ID (a deliberate choice), so a
     /// downloaded copy carries the quarantine flag, and Gatekeeper's 「仍要打开」 releases
     /// only the app that was opened -- this one. The overlay inside it is a second app
     /// that launchd starts, where nobody can be asked, and a quarantined one is refused
-    /// at exec: OS_REASON_CODESIGNING, the overlay never appears (measured 2026-11-20,
-    /// a never-run build; the same build without the flag started). So the app the
-    /// person has just let run takes the flag off its own helper before registering it.
-    static func releaseHelper() {
-        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LoginItems/ShittimLock.app")
-        var paths = [helper.path]
-        if let e = FileManager.default.enumerator(atPath: helper.path) {
-            for case let rel as String in e { paths.append(helper.path + "/" + rel) }
+    /// at exec: OS_REASON_CODESIGNING, the overlay never appears. Clear quarantine on the
+    /// helper and bundled assets before registering it.
+    static func clearQuarantine(at urls: [URL]) {
+        let fm = FileManager.default
+        var paths: [String] = []
+        for url in urls {
+            let p = url.path
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: p, isDirectory: &isDir) else { continue }
+            paths.append(p)
+            if isDir.boolValue, let e = fm.enumerator(atPath: p) {
+                for case let rel as String in e { paths.append(p + "/" + rel) }
+            }
         }
         for p in paths where getxattr(p, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) >= 0 {
             if removexattr(p, "com.apple.quarantine", XATTR_NOFOLLOW) != 0 {
@@ -146,49 +240,220 @@ enum Overlay {
         }
     }
 
+    static func releaseHelper() {
+        let base = Bundle.main.bundleURL
+        clearQuarantine(at: [
+            base.appendingPathComponent("Contents/Library"),
+            base.appendingPathComponent("Contents/Resources"),
+        ])
+    }
+
+    static func releaseHelperAsync(completion: @escaping () -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            releaseHelper()
+            DispatchQueue.main.async { completion() }
+        }
+    }
+
+    static func enableAsync(onStatus: ((String) -> Void)? = nil,
+                            completion: @escaping ((ok: Bool, text: String)) -> Void) {
+        DispatchQueue.main.async {
+            if let p = placementProblem { completion((false, p)); return }
+            if inFlight { completion((false, T("正在等待系统完成登录项登记…"))); return }
+            inFlight = true
+            func finish(_ res: (ok: Bool, text: String)) {
+                inFlight = false
+                completion(res)
+            }
+            try? FileManager.default.removeItem(atPath: rescueMarker)
+
+            func registerOnly(done: @escaping (Bool) -> Void) {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var regError: Error? = nil
+                    do {
+                        try service.register()
+                    } catch {
+                        regError = error
+                    }
+                    DispatchQueue.main.async {
+                        if let e = regError, service.status != .requiresApproval {
+                            NSLog("Shittim Logon: register failed: \(e)")
+                            finish((false, T("启用失败：%s", e.localizedDescription)))
+                            return
+                        }
+                        if service.status == .requiresApproval {
+                            SMAppService.openSystemSettingsLoginItems()
+                            finish((false, T("需要在「系统设置」的「登录项」中允许 Shittim Logon")))
+                            return
+                        }
+                        waitForOverlayAsync(seconds: 3.0, completion: done)
+                    }
+                }
+            }
+
+            func doRegister(done: @escaping (Bool) -> Void) {
+                if service.status == .enabled || service.status == .requiresApproval {
+                    unregisterAsync { registerOnly(done: done) }
+                } else {
+                    registerOnly(done: done)
+                }
+            }
+
+            // Short waits that watch for the overlay launchd starts by itself; see inFlight.
+            let backoffs: [Double] = [0.0, 2.0, 4.0, 8.0, 12.0]
+            func runAttempt(_ index: Int) {
+                if index >= backoffs.count {
+                    UserDefaults.standard.set(build, forKey: registeredBuildKey)
+                    finish((false, T("已启用，但锁屏程序未能启动；请停用后重新启用，或导出日志反馈")))
+                    return
+                }
+                if index == 0 {
+                    doRegister { started in
+                        if started {
+                            UserDefaults.standard.set(build, forKey: registeredBuildKey)
+                            finish((true, T("已启用，按 Control + Command + Q 锁定屏幕即可查看")))
+                        } else {
+                            NSLog("Shittim Logon: registered, but launchd did not start the overlay (attempt 1)")
+                            onStatus?(T("正在等待系统完成登录项登记…"))
+                            runAttempt(1)
+                        }
+                    }
+                    return
+                }
+                inspectLaunchdAsync { info in
+                    if let info = info {
+                        NSLog("Shittim Logon: launchd inspect attempt \(index + 1): state=\(info.state) lwcr=\(info.needsLwcr) exit=\(info.lastExit)")
+                    }
+                    waitForOverlayAsync(seconds: backoffs[index]) { started in
+                        if started {
+                            UserDefaults.standard.set(build, forKey: registeredBuildKey)
+                            finish((true, T("已启用，按 Control + Command + Q 锁定屏幕即可查看")))
+                            return
+                        }
+                        let afterKick: () -> Void = {
+                            doRegister { regOk in
+                                if regOk {
+                                    UserDefaults.standard.set(build, forKey: registeredBuildKey)
+                                    finish((true, T("已启用，按 Control + Command + Q 锁定屏幕即可查看")))
+                                } else {
+                                    NSLog("Shittim Logon: registered, but launchd did not start the overlay (attempt \(index + 1))")
+                                    runAttempt(index + 1)
+                                }
+                            }
+                        }
+                        if index == 1 && info?.needsLwcr == false {
+                            kickstartLaunchdAsync { _ in
+                                waitForOverlayAsync(seconds: 2.0) { kickedOk in
+                                    if kickedOk {
+                                        UserDefaults.standard.set(build, forKey: registeredBuildKey)
+                                        finish((true, T("已启用，按 Control + Command + Q 锁定屏幕即可查看")))
+                                    } else {
+                                        afterKick()
+                                    }
+                                }
+                            }
+                        } else {
+                            afterKick()
+                        }
+                    }
+                }
+            }
+
+            releaseHelperAsync { runAttempt(0) }
+        }
+    }
+
+    /// The synchronous forms are for the command line (`--login-item`) only. The work ends on
+    /// the main queue, which a nested run loop does not drain inside a main-queue block, so
+    /// they must never be called from one (the app's own buttons use the async forms); the
+    /// timeout keeps such a mistake from hanging.
+    static func waitSync<R>(timeout: Double, fallback: R, _ start: (@escaping (R) -> Void) -> Void) -> R {
+        var result: R? = nil
+        start { result = $0 }
+        let until = Date().addingTimeInterval(timeout)
+        while result == nil && Date() < until { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+        return result ?? fallback
+    }
+
+    static func enable() -> (ok: Bool, text: String) {
+        waitSync(timeout: 120, fallback: (false, "timed out")) { done in enableAsync(onStatus: nil, completion: done) }
+    }
+
     /// At every start of the app: a login item that is on but was registered from another
     /// build is registered again, for enable()'s reason -- after an update the overlay
     /// would otherwise not start at the next login. So an update is: replace the app,
     /// open it once.
+    static func refreshAfterUpdateAsync(onStatus: ((String) -> Void)? = nil,
+                                        completion: @escaping ((ok: Bool, text: String)?) -> Void) {
+        DispatchQueue.main.async {
+            guard state == .on,
+                  UserDefaults.standard.string(forKey: registeredBuildKey) != build,
+                  !inFlight else {
+                completion(nil)
+                return
+            }
+            onStatus?(T("正在为新版本更新登录项登记…"))
+            enableAsync(onStatus: onStatus) { r in
+                NSLog("Shittim Logon: registered again for build \(build): \(r.text)")
+                completion(r)
+            }
+        }
+    }
+
     static func refreshAfterUpdate() {
-        guard state == .on, UserDefaults.standard.string(forKey: registeredBuildKey) != build else { return }
-        let r = enable()
-        NSLog("Shittim Logon: registered again for build \(build): \(r.text)")
+        waitSync(timeout: 120, fallback: ()) { done in refreshAfterUpdateAsync(onStatus: nil) { _ in done(()) } }
     }
 
     /// onoff.h --disable: the login item goes, and the overlay running now is stopped
     /// (launchd's SIGTERM; one started by hand is asked to quit as well).
-    static func disable() -> (ok: Bool, text: String) {
-        var failed: Error? = nil
-        if service.status != .notRegistered && service.status != .notFound {
-            do { try service.unregister() } catch { failed = error }
+    static func disableAsync(completion: @escaping ((ok: Bool, text: String)) -> Void) {
+        DispatchQueue.main.async {
+            if inFlight {
+                completion((false, T("正在等待系统完成登录项登记…")))
+                return
+            }
+            inFlight = true
+            func finish(_ res: (ok: Bool, text: String)) {
+                inFlight = false
+                completion(res)
+            }
+            let needUnreg = service.status != .notRegistered && service.status != .notFound
+            DispatchQueue.global(qos: .userInitiated).async {
+                var failed: Error? = nil
+                if needUnreg {
+                    do { try service.unregister() } catch { failed = error }
+                }
+                DispatchQueue.main.async {
+                    stopRunningAsync {
+                        if let e = failed {
+                            NSLog("Shittim Logon: unregister failed: \(e)")
+                            finish((false, T("停用失败：%s", e.localizedDescription)))
+                        } else {
+                            finish((true, T("已停用，锁定屏幕恢复系统默认")))
+                        }
+                    }
+                }
+            }
         }
-        stopRunning()
-        if let e = failed {
-            NSLog("Shittim Logon: unregister failed: \(e)")
-            return (false, T("停用失败：%s", e.localizedDescription))
-        }
-        return (true, T("已停用，锁定屏幕恢复系统默认"))
     }
 
-    /// Asks every running overlay to quit -- its applicationWillTerminate puts the desktop
-    /// picture back -- and forces the ones still there after three seconds.
-    static func stopRunning() {
-        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
-        apps.forEach { $0.terminate() }
-        let until = Date().addingTimeInterval(3)
-        while Date() < until && apps.contains(where: { !$0.isTerminated }) {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-        }
-        apps.filter { !$0.isTerminated }.forEach { $0.forceTerminate() }
+    static func disable() -> (ok: Bool, text: String) {
+        waitSync(timeout: 30, fallback: (false, "timed out")) { done in disableAsync(completion: done) }
     }
 
     /// uninstall.cpp without --purge: the login item, the logs, the state files and the
     /// imported copies go; settings.txt stays (somebody reinstalling keeps their choices,
     /// and `bgm_track=` / `voice_pack=custom` in it ask for the file again in one click).
-    /// Then the app itself goes to the Trash. Returns the sentences to show.
+    /// Then the app itself goes to the Trash. Hands over the sentences to show.
+    static func uninstallAsync(_ store: Store, completion: @escaping ((ok: Bool, text: String)) -> Void) {
+        disableAsync { _ in completion(removeEverything(store)) }
+    }
+
     static func uninstall(_ store: Store) -> (ok: Bool, text: String) {
-        _ = disable()
+        waitSync(timeout: 30, fallback: (false, "timed out")) { done in uninstallAsync(store, completion: done) }
+    }
+
+    private static func removeEverything(_ store: Store) -> (ok: Bool, text: String) {
         store.s.restoreWallpaperIfLeft()
         let fm = FileManager.default
         try? fm.removeItem(atPath: NSHomeDirectory() + "/Library/Logs/ShittimLogon")

@@ -248,6 +248,17 @@ struct DisplayPage: View {
             store.float("render_scale").wrappedValue = [1, 0.9, 0.75][i]
         })
 
+        let unlockModes = ["off", "flash", "splash"]
+        let unlockIdx = unlockModes.firstIndex(of: store.string("unlock_animation").wrappedValue) ?? 2
+        let unlockMode = Binding<Int>(get: { unlockIdx }, set: {
+            store.string("unlock_animation").wrappedValue = unlockModes[$0]
+        })
+        let unlockDetail = unlockIdx == 0
+            ? T("解锁后立即隐藏覆盖层，不播放过渡动画")
+            : unlockIdx == 1
+            ? T("解锁时角色化作光效与三角粒子消散；直接解锁时房间柔焦淡出")
+            : T("解锁时播放什亭之匣接入过场，并随三角网格渐隐揭示桌面")
+
         Form {
             Section(T("显示器")) {
                 SwitchRow(title: T("锁定时屏幕常亮"), detail: T("场景显示期间保持屏幕开启，耗电高于熄屏"),
@@ -262,6 +273,10 @@ struct DisplayPage: View {
                 SwitchRow(title: T("全屏特效"),
                           detail: scene ? T("关闭后不绘制飘浮粒子") : T("「密码界面绘制角色与特效」关闭时不起作用"),
                           on: store.bool("fullscreen_fx")).disabled(!scene)
+            }
+            Section(T("过渡动画")) {
+                SegmentRow(title: T("解锁过渡"), detail: unlockDetail,
+                           options: [T("关"), T("角色化光"), T("什亭之匣")], selected: unlockMode)
             }
             Section {
                 ChoiceRow(title: T("帧率上限"), detail: T("不限制时最高每秒 120 帧"),

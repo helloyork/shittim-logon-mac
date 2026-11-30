@@ -8,11 +8,12 @@ import SwiftUI
 
 struct ScenesPage: View {
     @EnvironmentObject var store: Store
-    let open: (Int) -> Void
+    let open: (SceneTarget) -> Void
     @State private var held: HeldBoundary? = nil
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let _ = store.revision
         Form {
             periods
             character
@@ -24,31 +25,59 @@ struct ScenesPage: View {
 
     // ---- the periods
 
+    private var scheduleIndex: Binding<Int> {
+        Binding(get: { store.value("scene_schedule") == "appearance" ? 1 : 0 },
+                set: { store.string("scene_schedule").wrappedValue = $0 == 1 ? "appearance" : "periods" })
+    }
+
     private var periods: some View {
-        Section {
-            Note(text: T("锁定屏幕按当前时段，从该时段已启用的场景中随机选择一个。"))
-            PeriodBar(held: $held, open: open)
-            Note(text: store.periodCount >= 2 ? T("拖动分界线可调整时段的开始时间，点击时段可修改其场景与背景音乐。")
-                                              : T("点击时段可修改其场景与背景音乐。"))
-            // While a boundary is held, the rows it changes say so; the file waits for the release.
-            ForEach(store.periodOrder, id: \.self) { i in
-                NavigationLink(value: i) {
-                    HStack(alignment: .top, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 2).fill(periodColour(i, dark: scheme == .dark).fill)
-                            .frame(width: 4, height: 32)
-                        Label2(title: store.s.periodLabel(i),
-                               detail: held.map { store.s.periodSummary(i, withStart: $0.minute, of: $0.index) }
-                                   ?? store.s.periodSummary(i))
+        let byAppearance = store.value("scene_schedule") == "appearance"
+        return Section {
+            SegmentRow(title: T("切换方式"),
+                       options: [T("按时段"), T("跟随系统外观")],
+                       selected: scheduleIndex)
+            if byAppearance {
+                Note(text: T("锁定屏幕按 macOS 当前的浅色或深色外观，从对应外观已启用的场景中随机选择一个。"))
+                ForEach([false, true], id: \.self) { dark in
+                    NavigationLink(value: SceneTarget.appearance(dark)) {
+                        HStack(alignment: .top, spacing: 10) {
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(periodColour(dark ? 1 : 0, dark: scheme == .dark).fill)
+                                .frame(width: 4, height: 32)
+                            Label2(title: dark ? T("深色外观") : T("浅色外观"),
+                                   detail: store.s.appearanceSummary(dark))
+                        }
                     }
                 }
-            }
-            HStack {
-                Button(T("添加时段")) { store.edit { $0.addPeriod() } }.disabled(!store.s.canAddPeriod())
-                Spacer()
+            } else {
+                Note(text: T("锁定屏幕按当前时段，从该时段已启用的场景中随机选择一个。"))
+                PeriodBar(held: $held, open: { open(.period($0)) })
+                Note(text: store.periodCount >= 2 ? T("拖动分界线可调整时段的开始时间，点击时段可修改其场景与背景音乐。")
+                                                  : T("点击时段可修改其场景与背景音乐。"))
+                // While a boundary is held, the rows it changes say so; the file waits for the release.
+                ForEach(store.periodOrder, id: \.self) { i in
+                    NavigationLink(value: SceneTarget.period(i)) {
+                        HStack(alignment: .top, spacing: 10) {
+                            RoundedRectangle(cornerRadius: 2).fill(periodColour(i, dark: scheme == .dark).fill)
+                                .frame(width: 4, height: 32)
+                            Label2(title: store.s.periodLabel(i),
+                                   detail: held.map { store.s.periodSummary(i, withStart: $0.minute, of: $0.index) }
+                                       ?? store.s.periodSummary(i))
+                        }
+                    }
+                }
+                HStack {
+                    Button(T("添加时段")) { store.edit { $0.addPeriod() } }.disabled(!store.s.canAddPeriod())
+                    Spacer()
+                }
             }
         } footer: {
-            Note(text: store.s.canAddPeriod() ? T("新时段由最长的时段对半分出，沿用其场景与背景音乐。")
-                                                : T("各时段均已不足一小时，无法再分出新时段。"))
+            if byAppearance {
+                Note(text: T("系统外观设为「自动」时随日出日落切换；原有自定义时段保留在配置文件中。"))
+            } else {
+                Note(text: store.s.canAddPeriod() ? T("新时段由最长的时段对半分出，沿用其场景与背景音乐。")
+                                                    : T("各时段均已不足一小时，无法再分出新时段。"))
+            }
         }
     }
 

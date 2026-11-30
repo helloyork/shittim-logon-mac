@@ -81,6 +81,15 @@ NS_ASSUME_NONNULL_BEGIN
 
 // ---- the scenes
 
+- (BOOL)systemIsDark;
+- (NSString *)appearanceSummary:(BOOL)dark;
+- (BOOL)scene:(NSString *)scene inAppearance:(BOOL)dark;
+- (void)setScene:(NSString *)scene inAppearance:(BOOL)dark active:(BOOL)on;
+- (BOOL)appearanceUsesDefaultMusic:(BOOL)dark;
+- (void)setAppearanceUsesDefaultMusic:(BOOL)on dark:(BOOL)dark;
+- (NSArray<NSArray<NSString *> *> *)tracksForAppearance:(BOOL)dark;
+- (BOOL)track:(NSString *)track inAppearance:(BOOL)dark;
+- (BOOL)setTrack:(NSString *)track inAppearance:(BOOL)dark on:(BOOL)on;
 - (NSArray<NSString *> *)sceneNames;
 - (nullable NSString *)thumbnailFor:(NSString *)scene;
 

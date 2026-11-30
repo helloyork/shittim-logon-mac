@@ -44,6 +44,7 @@
 #include "ui_mac.h"
 #include "voice_mac.h"
 #include "wallpaper_mac.h"
+#include "transition_mac.h"
 
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
@@ -166,9 +167,13 @@ static OSStatus OnRescueKey(EventHandlerCallRef, EventRef, void *ctx);
 // ------------------------------------------------------------------ the app
 
 static std::string g_dir, g_pinned;
+static std::string g_previewUnlock;
 // R57: how long the session has to stay unlocked before the next lock may show
 // another room.
 static constexpr double kRotateAfter = 15.0;
+static constexpr NSUInteger kHeldModifierMask =
+    NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption |
+    NSEventModifierFlagCommand | NSEventModifierFlagFunction;
 static float g_scale = 1.0f;
 static double g_ttl = 0;
 
@@ -193,6 +198,8 @@ static double g_ttl = 0;
     double lastSysKey;        // the same for NX_SYSDEFINED (media keys)
     NSUInteger lastFlags;
     bool lastButton;
+    double lockShownAt;
+    bool waitLockRelease;
     int frames;
     double fpsT;
     // voice, subtitle, clock
@@ -228,6 +235,9 @@ static double g_ttl = 0;
     bool inLock;              // between -locked and -unlocked
     bool seenLocked;          // the session has said "locked" during this lock
     int unlockedReads;        // ... and "unlocked" this many beats running since
+    mactrans::Runner transition;
+    bool transitioning;
+    bool transitionTried;     // -ensureTransition ran (it is not retried after a failure)
 }
 
 // overlay.cpp's VoiceAnchor: the room's speaker while the room is up, else the
@@ -270,6 +280,8 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     // wmain's ApplyScenePick: what the queue says, or a draw when it cannot be obeyed.
     const std::string first = g_pinned.empty() ? macconfig::Pick(cfg, host::Log).name : g_pinned;
     if (![self loadScene:first]) exit(1);
+    if (!g_previewUnlock.empty() || cfg.unlockAnimation != macconfig::UnlockAnimation::Off)
+        [self ensureTransition];
 
     screenFrame = screen.frame;
     window = [[OverlayWindow alloc] initWithContentRect:screen.frame styleMask:NSWindowStyleMaskBorderless
@@ -315,6 +327,7 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     NSDistributedNotificationCenter *dnc = NSDistributedNotificationCenter.defaultCenter;
     [dnc addObserver:self selector:@selector(locked) name:@"com.apple.screenIsLocked" object:nil];
     [dnc addObserver:self selector:@selector(unlocked) name:@"com.apple.screenIsUnlocked" object:nil];
+    [dnc addObserver:self selector:@selector(appearanceChanged) name:@"AppleInterfaceThemeChangedNotification" object:nil];
     NSNotificationCenter *wnc = NSWorkspace.sharedWorkspace.notificationCenter;
     [wnc addObserver:self selector:@selector(screensSlept) name:NSWorkspaceScreensDidSleepNotification object:nil];
     [wnc addObserver:self selector:@selector(screensWoke) name:NSWorkspaceScreensDidWakeNotification object:nil];
@@ -322,8 +335,13 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
         host::Log(L"ttl reached, quitting"); [NSApp terminate:nil]; });
     // Started while somebody is using the machine: that is the Windows overlay's park
     // at sign-in, which keeps the queue in season and rotates after 15 s unlocked.
-    if (SessionLocked()) [self locked];
-    else [self beginGap];
+    if (!g_previewUnlock.empty()) {
+        [self previewUnlockTransition];
+    } else if (SessionLocked()) {
+        [self locked];
+    } else {
+        [self beginGap];
+    }
 }
 
 // A new layer for `name`, replacing the one there only if it loads. Called at start
@@ -441,6 +459,23 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     if (!want.empty() && want != scene) [self loadScene:want];
 }
 
+- (void)appearanceChanged {
+    if (shown || transitioning || !g_pinned.empty()) return;
+    [self requeue:false];
+}
+
+// The transition runner compiles its shaders and loads its splash art once (45-97 ms on
+// an M5, measured 2026-11-30), and only for someone who has the unlock transition on: with
+// it off the overlay stays 75 MB smaller. Its full-screen targets come and go with each
+// transition (transition_mac.h EnsureTargets / Release).
+- (void)ensureTransition {
+    if (transition.ready || transitionTried) return;
+    transitionTried = true;
+    const double t0 = CACurrentMediaTime();
+    const bool ok = transition.Init(dev, g_dir, W, H, host::Log);
+    host::Log(L"trans: init %hs in %.0f ms", ok ? "done" : "FAILED", (CACurrentMediaTime() - t0) * 1000.0);
+}
+
 // Between locks: dcomp.h's WaitForLogonDesktop. The season tick at once and every
 // minute after; the one rotation once the session has been unlocked for 15 s (R57).
 // A lock ends the gap before either fires again.
@@ -460,8 +495,75 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     });
 }
 
+- (void)previewUnlockTransition {
+    const macconfig::UnlockAnimation mode = macconfig::ParseUnlockAnimation(g_previewUnlock, macconfig::UnlockAnimation::Splash);
+    if (mode == macconfig::UnlockAnimation::Off) { [NSApp terminate:nil]; return; }
+
+    layer->ResetToIdle();
+    layer->updateRoomCamera();
+    clock.Configure(cfg.set, macconfig::Dir().UTF8String, host::Log);
+    clock.Invalidate();
+    if (mode == macconfig::UnlockAnimation::Flash) {
+        layer->Trigger();
+        for (int s = 0; s < 120 && layer->phase < fx::Phase::Present; s++) {
+            layer->Step(0.02f);
+            if (layer->phase == fx::Phase::Entering && !layer->enterFlash.active) {
+                layer->RenderGpu(dev, dev);
+            }
+        }
+        layer->Step(0.02f);
+    }
+    layer->uiHasContent = clock.Update(layer->uiRT, host::Log);
+    layer->RenderGpu(dev, dev);
+
+    id<MTLTexture> snap = layer->resolveRT.tex ? layer->resolveRT.tex->tex : nil;
+    const bool isDay = scenes::Resolve(scene).when == scenes::TimeOfDay::Day;
+    const bool ok = (mode == macconfig::UnlockAnimation::Splash)
+                        ? transition.BeginUnlockSplash(dev, isDay, snap)
+                        : transition.BeginUnlockFlash(dev, layer.get(), character, isDay,
+                                                      layer->phase >= fx::Phase::Entering, snap);
+    if (!ok) { [NSApp terminate:nil]; return; }
+
+    transitioning = true;
+    window.ignoresMouseEvents = YES;
+    window.alphaValue = 1;
+    [self presentTexture:transition.Render(dev) sync:true];
+    sky::Attach(window);
+    [window orderFrontRegardless];
+    sky::Attach(window);
+    heartMaxGap = 0;
+    watchdog::Arm(true);
+    last = CACurrentMediaTime();
+    lastKey = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
+    lastSysKey = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, (CGEventType)14);
+    lastFlags = NSEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    [self startTimer];
+    host::Log(L"preview: unlock '%hs' started", macconfig::UnlockAnimationText(mode));
+}
+
+- (void)finishTransition {
+    if (!transitioning) return;
+    transitioning = false;
+    host::Log(L"transition: finished (longest main-thread gap: %.0f ms)", heartMaxGap / 1e6);
+    watchdog::Arm(false);
+    [timer invalidate]; timer = nil;
+    [self presentTexture:nil sync:true];
+    [window orderOut:nil];
+    transition.Release();
+    if (!g_previewUnlock.empty()) {
+        [NSApp terminate:nil];
+        return;
+    }
+    [self beginGap];
+}
+
 - (void)locked {
     host::Log(L"LOCKED");
+    if (transitioning) {
+        transitioning = false;
+        transition.Release();
+        [timer invalidate]; timer = nil;
+    }
     inLock = true;
     seenLocked = SessionLocked();
     unlockedReads = 0;
@@ -552,32 +654,70 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     last = CACurrentMediaTime();
     lastKey = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
     lastSysKey = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, (CGEventType)14);
-    lastFlags = NSEvent.modifierFlags;
-    lastButton = false;
+    lastFlags = NSEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    lastButton = (NSEvent.pressedMouseButtons & 1) != 0;
+    lockShownAt = last;
+    waitLockRelease = (lastFlags & kHeldModifierMask) != 0;
     frames = 0; fpsT = last;
     [self startTimer];
     if (cfg.set.keepDisplayOn) [self holdDisplay:true];
+    if (cfg.unlockAnimation != macconfig::UnlockAnimation::Off && !transition.ready && !transitionTried) {
+        // Switched on since launch: after this frame is on screen, so it is ready by the unlock.
+        dispatch_async(dispatch_get_main_queue(), ^{ if (self->inLock) [self ensureTransition]; });
+    }
 }
 
 - (void)unlocked {
     // Once per lock: the heartbeat may have seen the unlock first.
     if (!inLock) return;
     inLock = false;
+    waitLockRelease = false;
     host::Log(L"UNLOCKED (longest main-thread gap while shown: %.0f ms)", heartMaxGap / 1e6);
-    watchdog::Arm(false);
     [self holdDisplay:false];
     wall.Out(host::Log);
     voice.End();
     [subs hidePanel];
+    // An unlock is the room leaving, not the password going in: overlay.cpp's table,
+    // "out over 0.5 s".
+    bgm.Leave(macbgm::kFadePause, true);
+
+    const bool wantSplash = shown && !asleep && cfg.unlockAnimation == macconfig::UnlockAnimation::Splash;
+    const bool wantFlash = shown && !asleep && cfg.unlockAnimation == macconfig::UnlockAnimation::Flash && !credentialGone;
+    if (wantSplash || wantFlash) {
+        id<MTLTexture> snap = (!credentialGone && layer && layer->resolveRT.tex) ? layer->resolveRT.tex->tex : nil;
+        const bool isDay = scenes::Resolve(scene).when == scenes::TimeOfDay::Day;
+        bool ok = false;
+        if (wantSplash) {
+            ok = transition.BeginUnlockSplash(dev, isDay, snap);
+        } else {
+            const bool isFg = layer && layer->phase >= fx::Phase::Entering;
+            ok = transition.BeginUnlockFlash(dev, layer.get(), character, isDay, isFg, snap);
+        }
+        if (ok) {
+            shown = false;
+            transitioning = true;
+            asleep = false;
+            window.ignoresMouseEvents = YES;
+            window.alphaValue = 1;
+            [self presentTexture:transition.Render(dev) sync:true];
+            heartMaxGap = 0;
+            watchdog::Arm(true);
+            last = CACurrentMediaTime();
+            [self startTimer];
+            host::Log(L"unlock: playing '%hs' transition", macconfig::UnlockAnimationText(cfg.unlockAnimation));
+            return;
+        }
+    }
+
+    watchdog::Arm(false);
     shown = false;
+    transitioning = false;
+    transition.Release();
     [timer invalidate]; timer = nil;
     // Leave nothing in the layer for the next lock to show: a transparent frame, on
     // screen, before the window goes.
     [self presentFrame:nullptr sync:true];
     [window orderOut:nil];
-    // An unlock is the room leaving, not the password going in: overlay.cpp's table,
-    // "out over 0.5 s".
-    bgm.Leave(macbgm::kFadePause, true);
     asleep = false;
     [self beginGap];
 }
@@ -586,9 +726,11 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
 // plays and nothing is drawn (the Windows overlay's R46). The scene stays where it
 // was and carries on when the display wakes.
 - (void)screensSlept {
+    if (transitioning) [self finishTransition];
     if (!shown || asleep) return;
     host::Log(L"display asleep -- quiet");
     asleep = true;
+    waitLockRelease = false;
     watchdog::Arm(false);
     voice.FadeOut();
     bgm.Leave(macbgm::kFadePause, false);
@@ -612,7 +754,7 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
 // on two beats running.
 - (void)heartbeat {
     const uint64_t now = watchdog::Now();
-    if (shown && !asleep && now - heartLast > heartMaxGap) heartMaxGap = now - heartLast;
+    if ((shown || transitioning) && !asleep && now - heartLast > heartMaxGap) heartMaxGap = now - heartLast;
     heartLast = now;
     watchdog::beat = now;
     if (!inLock || !shown) return;
@@ -642,6 +784,9 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
 - (void)rescue {
     host::Log(L"rescue: Control+Option+F11 -- taking the overlay off the screen");
     watchdog::Arm(false);
+    shown = false;
+    transitioning = false;
+    transition.Release();
     window.alphaValue = 0;
     [window orderOut:nil];
     NSString *path = RescuePath();
@@ -685,29 +830,28 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     return path.UTF8String;
 }
 
-// Hands a finished frame (or, with `bmp` null, a transparent one) to the screen. With
+// Hands a finished texture (or nil for a transparent frame) to the screen. With
 // `sync` the drawable is presented inside the current Core Animation transaction after
 // the GPU has scheduled it, so whatever follows -- showing or hiding the window -- is
 // composited with this frame and not the one before it.
-- (void)presentFrame:(ID2D1Bitmap1 *)bmp sync:(bool)sync {
+- (void)presentTexture:(id<MTLTexture>)tex sync:(bool)sync {
     if (sync) metal.presentsWithTransaction = YES;
     // render_scale: the scene's targets are smaller than the screen (spine_layer.h
     // scaledDim), and Windows' DCompDrawImpl scales the frame into the window. Here the
     // drawable takes the frame's size and the layer's own gravity (resize) scales it up --
     // a 1:1 copy into a screen-sized drawable put it in the top-left corner and left the
     // rest of the drawable as whatever an earlier frame had there.
-    if (bmp && layer) {
-        const CGSize want = CGSizeMake(layer->resolveRT.w, layer->resolveRT.h);
+    if (tex) {
+        const CGSize want = CGSizeMake(tex.width, tex.height);
         if (!CGSizeEqualToSize(metal.drawableSize, want)) metal.drawableSize = want;
     }
     id<CAMetalDrawable> drawable = [metal nextDrawable];
     if (drawable) {
         dev->EndEncoder();
-        auto *surf = bmp ? dynamic_cast<ID3D11Texture2D *>(bmp->surface) : nullptr;
-        if (surf) {
+        if (tex) {
             id<MTLBlitCommandEncoder> b = [dev->Cmd() blitCommandEncoder];
-            [b copyFromTexture:surf->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                    sourceSize:MTLSizeMake(layer->resolveRT.w, layer->resolveRT.h, 1)
+            [b copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                    sourceSize:MTLSizeMake(tex.width, tex.height, 1)
                      toTexture:drawable.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
             [b endEncoding];
         } else {
@@ -732,6 +876,11 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     }
 }
 
+- (void)presentFrame:(ID2D1Bitmap1 *)bmp sync:(bool)sync {
+    auto *surf = bmp ? dynamic_cast<ID3D11Texture2D *>(bmp->surface) : nullptr;
+    [self presentTexture:(surf ? surf->tex : nil) sync:sync];
+}
+
 // Logs the window, view and drawable when they are not what the frame is drawn for --
 // once per distinct state, so a stretch somebody sees can be found by its time.
 - (void)checkGeometry:(const char *)when {
@@ -750,8 +899,7 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
 }
 
 - (void)tick {
-    if (!shown) return;
-    if (geomFrames < 120) { geomFrames++; [self checkGeometry:"lock"]; }
+    if (!shown && !transitioning) return;
     const double now = CACurrentMediaTime();
     float dt = (float)(now - last);
     last = now;
@@ -764,13 +912,15 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     const float py = (float)((sf.origin.y + sf.size.height - m.y) * pxPerPt);
     const bool button = (NSEvent.pressedMouseButtons & 1) != 0;
 
-    // Wake: any key (including a bare modifier) or a click while the room is up.
+    // Wake: any key (or new modifier press / CapsLock toggle) or a click while the room is up.
     const double k = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
     // NX_SYSDEFINED: the media keys -- F11 on a laptop's top row without Fn.
     const double sk = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, (CGEventType)14);
     const NSUInteger flags = NSEvent.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
     const bool pressed = k + 0.005 < lastKey || sk + 0.005 < lastSysKey;
-    const bool key = k + 0.005 < lastKey || flags != lastFlags;
+    const bool modPressed = ((flags & ~lastFlags) != 0) ||
+                            (((flags ^ lastFlags) & NSEventModifierFlagCapsLock) != 0);
+    const bool key = k + 0.005 < lastKey || modPressed;
     lastKey = k; lastSysKey = sk; lastFlags = flags;
 
     // Control+Option+F11 on the lock screen. The Carbon hot key (-armRescue) is armed but
@@ -782,15 +932,39 @@ static bool VoiceAnchor(void *ctx, voice::Who who, int *x, int *y, subtitle::Box
     // lock screen. What can be read is the modifiers and *that* a key went down. So
     // here the chord is Control+Option held and a key pressed with them -- F11 is the
     // key people are told, any key does it; typing a password never holds both.
+    // Only while the room is up on the lock screen: during a click-through transition the
+    // person is on the desktop, where Control+Option+<key> is an ordinary shortcut (window
+    // managers, VoiceOver) and the hot key itself is delivered (measured 2026-11-30: with
+    // this test missing, Control+Option+Right during a click-through transition wrote the
+    // marker).
     const NSEventModifierFlags chord = NSEventModifierFlagControl | NSEventModifierFlagOption;
-    if ((flags & chord) == chord && pressed) {
+    if (inLock && shown && (flags & chord) == chord && pressed) {
         host::Log(L"rescue: a key with Control+Option on the lock screen (input monitoring %hs)",
                   CGPreflightListenEventAccess() ? "granted" : "not granted");
         [self rescue];
         return;
     }
-    if (layer->phase == fx::Phase::Idle && (key || (button && !lastButton))) {
-        host::Log(L"wake: %hs", key ? "key" : "click");
+
+    if (transitioning) {
+        transition.Step(dt);
+        if (transition.Finished()) {
+            [self finishTransition];
+            return;
+        }
+        if (id<MTLTexture> tex = transition.Render(dev)) [self presentTexture:tex sync:false];
+        else dev->Flush(false);
+        return;
+    }
+
+    if (geomFrames < 120) { geomFrames++; [self checkGeometry:"lock"]; }
+    const bool suppressKey = waitLockRelease;
+    if (waitLockRelease && ((flags & kHeldModifierMask) == 0 || now - lockShownAt >= 0.8)) {
+        waitLockRelease = false;
+    }
+    const bool wakeKey = key && !suppressKey;
+    const bool wakeClick = button && !lastButton;
+    if (layer->phase == fx::Phase::Idle && (wakeKey || wakeClick)) {
+        host::Log(L"wake: %hs", wakeKey ? "key" : "click");
         layer->Trigger();
     }
 
@@ -925,9 +1099,10 @@ int main(int argc, char **argv) {
             if (std::strcmp(argv[i], "auto") != 0) g_pinned = argv[i];
             i++;
         }
-        for (; i + 1 < argc; i += 2) {
-            if (!std::strcmp(argv[i], "--scale")) g_scale = std::atof(argv[i + 1]);
-            if (!std::strcmp(argv[i], "--ttl")) g_ttl = std::atof(argv[i + 1]);
+        for (; i < argc; i++) {
+            if (!std::strcmp(argv[i], "--scale") && i + 1 < argc) g_scale = std::atof(argv[++i]);
+            else if (!std::strcmp(argv[i], "--ttl") && i + 1 < argc) g_ttl = std::atof(argv[++i]);
+            else if (!std::strcmp(argv[i], "--preview-unlock") && i + 1 < argc) g_previewUnlock = argv[++i];
         }
         setlocale(LC_ALL, "en_US.UTF-8");
         host::OpenLog(host::DefaultLogPath());

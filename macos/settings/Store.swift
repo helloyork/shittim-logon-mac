@@ -40,6 +40,8 @@ final class Store: ObservableObject {
     }
     func value(_ key: String) -> String { _ = revision; return s.string(for: key) }
     func on(_ key: String) -> Bool { _ = revision; return s.bool(for: key) }
+    @Published var overlayBusy = false
+    @Published var overlayStatus: String? = nil
 
     // ---- periods, read fresh each time
 

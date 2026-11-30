@@ -42,15 +42,20 @@ enum Page: String, CaseIterable, Identifiable {
     }
 }
 
+enum SceneTarget: Hashable {
+    case period(Int)
+    case appearance(Bool)
+}
+
 struct PageView: View {
     let page: Page
-    @Binding var path: [Int]
+    @Binding var path: [SceneTarget]
 
     var body: some View {
         NavigationStack(path: $path) {
             Group {
                 switch page {
-                case .scenes: ScenesPage { i in path.append(i) }
+                case .scenes: ScenesPage { target in path.append(target) }
                 case .sound: SoundPage()
                 case .subtitle: SubtitlePage()
                 case .display: DisplayPage()
@@ -59,9 +64,14 @@ struct PageView: View {
                 case .about: AboutPage()
                 }
             }
-            .navigationDestination(for: Int.self) { i in
-                PeriodPage(index: i, close: { if !path.isEmpty { path.removeLast() } },
-                           open: { j in if j != i { path = [j] } })
+            .navigationDestination(for: SceneTarget.self) { target in
+                switch target {
+                case .period(let i):
+                    PeriodPage(index: i, close: { if !path.isEmpty { path.removeLast() } },
+                               open: { j in if j != i { path = [.period(j)] } })
+                case .appearance(let dark):
+                    AppearancePage(dark: dark)
+                }
             }
         }
     }
@@ -80,8 +90,9 @@ struct Unfinished: View {
 struct RootView: View {
     @EnvironmentObject var store: Store
     @State var page: Page? = .scenes
-    @State private var path: [Int] = []
+    @State private var path: [SceneTarget] = []
     @State private var setup = Setup.needed
+    @State private var didCheckUpdate = false
 
     var body: some View {
         let _ = store.language
@@ -96,6 +107,22 @@ struct RootView: View {
                 .id("\(page?.rawValue ?? "")-\(store.language)")
         }
         .onChange(of: page) { _ in path = [] }
+        .onAppear {
+            guard !Shot.active && !didCheckUpdate else { return }
+            didCheckUpdate = true
+            Overlay.refreshAfterUpdateAsync(onStatus: { status in
+                store.overlayBusy = true
+                store.overlayStatus = status
+                store.say(status)
+            }) { r in
+                store.overlayBusy = false
+                store.overlayStatus = nil
+                guard let r = r else { return }
+                let msg = r.ok ? T("已为新版本更新登录项登记") : r.text
+                store.say(msg)
+                NSLog("Shittim Logon: refreshAfterUpdateAsync -> \(msg)")
+            }
+        }
         .overlay(alignment: .bottom) {
             if let e = store.s.saveError {
                 Text(e).padding(8).background(.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 6))
@@ -124,6 +151,9 @@ struct SettingsApp: App {
                 .frame(minWidth: 760, minHeight: 520)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     store.reload()   // the file may have been edited by hand meanwhile
+                }
+                .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("AppleInterfaceThemeChangedNotification"))) { _ in
+                    store.reload()
                 }
         }
         .windowResizability(.contentMinSize)
@@ -187,7 +217,6 @@ enum Main {
             print(s.exportLogs(&path), path ?? "")
             exit(path == nil ? 1 : 0)
         }
-        Overlay.refreshAfterUpdate()
         SettingsApp.main()
     }
 }
@@ -213,6 +242,9 @@ enum Shot {
             content = AnyView(RootView().environmentObject(store).frame(width: width, height: 640))
         } else if page.hasPrefix("period:"), let n = Int(page.dropFirst(7)) {
             content = AnyView(NavigationStack { PeriodPage(index: n, close: {}, open: { _ in }) }.environmentObject(store)
+                .frame(width: width, height: 1500))
+        } else if page == "appearance:light" || page == "appearance:dark" {
+            content = AnyView(NavigationStack { AppearancePage(dark: page == "appearance:dark") }.environmentObject(store)
                 .frame(width: width, height: 1500))
         } else if page.hasPrefix("setup:"), let n = Int(page.dropFirst(6)), let sp = SetupView.Page(rawValue: n) {
             content = AnyView(SetupView(shown: .constant(true), page: sp).environmentObject(store))

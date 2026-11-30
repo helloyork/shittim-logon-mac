@@ -59,7 +59,9 @@ system. Three things make sure it does (`macos/src/lockscreen.mm`):
   Monitoring permission no key except the modifiers can be read, only *that* a key went
   down. So on the lock screen the chord is **Control+Option held and any key pressed**
   (media keys included). F11 is the key people are told; typing a password never holds
-  both modifiers.
+  both modifiers. Only there, though: during the click-through unlock transition the
+  person is on the desktop, where Control+Option with a key is an ordinary shortcut, so
+  only the hot key itself counts.
 - The unlock is also read off the session every half second, so a lost unlock
   notification cannot leave the room over the desktop.
 - A watchdog thread ends the process if the main thread has been silent for 8 s with the
@@ -146,7 +148,10 @@ back if a crash left the room behind.
 - The frame loop's own log line is the last thing in a frame. An exception mid-frame
   shows up as the fps lines stopping, not as an error.
 - An ad hoc signature is the code's own hash, and launchd checks a login item against
-  the requirement taken when it was registered. A new build has to be registered again.
+  the requirement taken when it was registered. A new build has to be registered again,
+  and its first spawn still fails (`needs LWCR update`) until launchd renews the
+  requirement on its own a moment later, so the app watches for the overlay rather than
+  registering again at once.
 - Gatekeeper's "Open Anyway" releases only the app that was opened. The helper inside
   it is a second app that launchd starts, and a quarantined one is refused at exec, so
   the app takes the quarantine flag off its own helper before registering it.

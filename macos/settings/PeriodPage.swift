@@ -77,7 +77,10 @@ struct PeriodPage: View {
         Section {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
                 ForEach(store.s.sceneNames(), id: \.self) { scene in
-                    SceneTile(scene: scene, index: index)
+                    let on = store.s.scene(scene, inPeriod: index)
+                    SceneTile(scene: scene, on: on) {
+                        store.edit { $0.setScene(scene, inPeriod: index, active: !on) }
+                    }
                 }
             }
             .padding(.vertical, 4)
@@ -134,17 +137,75 @@ struct PeriodPage: View {
     }
 }
 
-/// ThumbTile: the scene's thumbnail, its name, and whether this period offers it.
+struct AppearancePage: View {
+    @EnvironmentObject var store: Store
+    let dark: Bool
+
+    var body: some View {
+        let _ = store.revision
+        Form {
+            scenes
+            music
+        }
+        .formStyle(.grouped)
+        .navigationTitle(dark ? T("深色外观") : T("浅色外观"))
+    }
+
+    private var scenes: some View {
+        Section {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
+                ForEach(store.s.sceneNames(), id: \.self) { scene in
+                    let on = store.s.scene(scene, inAppearance: dark)
+                    SceneTile(scene: scene, on: on) {
+                        store.edit { $0.setScene(scene, inAppearance: dark, active: !on) }
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Text(T("场景"))
+        } footer: {
+            Note(text: T("此外观未启用任何场景时，从另一外观的场景中选择。"))
+        }
+    }
+
+    private var music: some View {
+        let useDefault = store.s.appearanceUsesDefaultMusic(dark)
+        return Section {
+            SwitchRow(title: T("使用默认曲目"), detail: store.s.defaultMusicLabel(),
+                      on: Binding(get: { useDefault },
+                                  set: { v in store.edit { $0.setAppearanceUsesDefaultMusic(v, dark: dark) } }))
+            if !useDefault {
+                ForEach(store.s.tracks(forAppearance: dark), id: \.self) { t in
+                    Toggle(isOn: Binding(get: { store.s.track(t[0], inAppearance: dark) },
+                                         set: { on in
+                                             if !store.s.setTrack(t[0], inAppearance: dark, on: on) {
+                                                 store.say(T("至少选择一首曲目；如需使用默认曲目，请打开「使用默认曲目」"))
+                                             }
+                                             store.edit { _ in }
+                                         })) {
+                        Label2(title: t[1], detail: t[2])
+                    }
+                    .toggleStyle(.checkbox)
+                }
+            }
+        } header: {
+            Text(T("背景音乐"))
+        } footer: {
+            if !useDefault { Note(text: T("选择多首曲目时随机播放，播放结束后切换至另一首，不连续重复同一首。")) }
+        }
+    }
+}
+
+/// ThumbTile: the scene's thumbnail, its name, and whether this slot offers it.
 struct SceneTile: View {
     @EnvironmentObject var store: Store
     let scene: String
-    let index: Int
+    let on: Bool
+    let toggle: () -> Void
 
     var body: some View {
-        let on = store.s.scene(scene, inPeriod: index)
-        Button {
-            store.edit { $0.setScene(scene, inPeriod: index, active: !on) }
-        } label: {
+        Button(action: toggle) {
             VStack(alignment: .leading, spacing: 6) {
                 ZStack(alignment: .topTrailing) {
                     thumbnail

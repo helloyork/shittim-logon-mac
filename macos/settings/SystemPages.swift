@@ -12,8 +12,6 @@ struct SystemPage: View {
     @EnvironmentObject var store: Store
     /// Moves when the switch has done something, so the rows read the machine again.
     @State private var tick = 0
-    /// Enabling can take twenty seconds (Overlay.enable's retries).
-    @State private var busy = false
 
     private var logPath: String { NSHomeDirectory() + "/Library/Logs/ShittimLogon/lockscreen.log" }
 
@@ -66,25 +64,36 @@ struct SystemPage: View {
     @ViewBuilder private var master: some View {
         let _ = tick
         let state = Overlay.state
+        let busy = store.overlayBusy
+        let detail: String = {
+            if busy, let st = store.overlayStatus, !st.isEmpty { return st }
+            if state == .on { return T("关闭后锁定屏幕恢复系统默认，设置与文件保留") }
+            if state == .needsApproval { return T("需要在「系统设置」的「登录项」中允许 Shittim Logon") }
+            if Overlay.rescued { return T("已在锁定屏幕按 Control + Option + F11 停用；打开此开关即可重新启用") }
+            return T("当前已停用，锁定屏幕为系统默认")
+        }()
         Section {
             if state == .notBundled {
                 // A development build: no login item inside it to switch.
                 Label2(title: "Shittim Logon", detail: Overlay.running ? T("正在运行") : T("未在运行"))
             } else {
                 Toggle(isOn: Binding(get: { state == .on }, set: { on in
-                    busy = true
-                    DispatchQueue.main.async {
-                        let r = on ? Overlay.enable() : Overlay.disable()
-                        busy = false
+                    guard !store.overlayBusy else { return }
+                    store.overlayBusy = true
+                    store.overlayStatus = nil
+                    let done: ((ok: Bool, text: String)) -> Void = { r in
+                        store.overlayBusy = false
+                        store.overlayStatus = nil
                         store.say(r.text)
                         tick += 1
                     }
+                    if on {
+                        Overlay.enableAsync(onStatus: { store.overlayStatus = $0 }, completion: done)
+                    } else {
+                        Overlay.disableAsync(completion: done)
+                    }
                 })) {
-                    Label2(title: T("启用 Shittim Logon"),
-                           detail: state == .on ? T("关闭后锁定屏幕恢复系统默认，设置与文件保留")
-                                 : state == .needsApproval ? T("需要在「系统设置」的「登录项」中允许 Shittim Logon")
-                                 : Overlay.rescued ? T("已在锁定屏幕按 Control + Option + F11 停用；打开此开关即可重新启用")
-                                 : T("当前已停用，锁定屏幕为系统默认"))
+                    Label2(title: T("启用 Shittim Logon"), detail: detail)
                 }
                 .toggleStyle(.switch)
                 .disabled(busy)
@@ -109,12 +118,15 @@ struct SystemPage: View {
         ask.addButton(withTitle: T("取消"))
         ask.alertStyle = .warning
         guard ask.runModal() == .alertFirstButtonReturn else { return }
-        let r = Overlay.uninstall(store)
-        let done = NSAlert()
-        done.messageText = r.ok ? T("卸载完成。") : T("卸载未完成")
-        done.informativeText = r.text
-        done.runModal()
-        NSApp.terminate(nil)
+        store.overlayBusy = true
+        Overlay.uninstallAsync(store) { r in
+            store.overlayBusy = false
+            let done = NSAlert()
+            done.messageText = r.ok ? T("卸载完成。") : T("卸载未完成")
+            done.informativeText = r.text
+            done.runModal()
+            NSApp.terminate(nil)
+        }
     }
 }
 

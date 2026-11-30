@@ -129,6 +129,7 @@ static std::wstring Wide(const std::string &s) { return W(NS(s)); }
 @implementation SLSettings {
     settingsfile::File _file;
     scenes::Settings _set;
+    macconfig::Settings _mac;
     NSInteger _revision;
     NSString *_saveError;
 }
@@ -143,10 +144,16 @@ static std::wstring Wide(const std::string &s) { return W(NS(s)); }
     return self;
 }
 
+- (void)parseMac {
+    _mac = macconfig::Settings{};
+    macconfig::ParseMacSettings(_file.Text(), _mac);
+}
+
 - (void)reload {
     macconfig::Load(nullptr);            // defaults, or the blocks an older file lacks
     _file.Load();
     _set = scenes::ParseSettings(_file.Text());
+    [self parseMac];
     _revision++;
 }
 
@@ -158,6 +165,7 @@ static std::wstring Wide(const std::string &s) { return W(NS(s)); }
 - (void)touch {
     _saveError = _file.Save() ? nil : NS(Tr(L"无法写入配置文件，请检查文件权限"));
     _set = scenes::ParseSettings(_file.Text());
+    [self parseMac];
     _revision++;
 }
 
@@ -208,16 +216,8 @@ static const std::map<std::string, int scenes::Settings::*> &Ints() {
 }
 
 - (BOOL)boolFor:(NSString *)key {
-    // The Mac's own switch, which scenes::Settings does not carry: read as config_mac.h
-    // reads it, from the line that sets it.
-    if ([key isEqualToString:@"experimental_lock_wallpaper"]) {
-        const int at = _file.FindSetting("experimental_lock_wallpaper");
-        if (at < 0) return NO;
-        const std::string &line = _file.lines[(size_t)at];
-        std::string v = scenes::trim(line.substr(line.find('=') + 1));
-        for (char &c : v) c = (char)std::tolower((unsigned char)c);
-        return macconfig::ParseBool(v, false);
-    }
+    // The Mac's own switches, parsed alongside config_mac.h.
+    if ([key isEqualToString:@"experimental_lock_wallpaper"]) return _mac.lockWallpaper;
     const auto it = Bools().find(U(key));
     if (it == Bools().end()) { NSLog(@"settings: %@ is not a switch", key); return NO; }
     return _set.*(it->second);
@@ -262,6 +262,8 @@ static const std::map<std::string, int scenes::Settings::*> &Ints() {
     if (k == "voice_subtitle_background") return NS(subtitle::ToHex(_set.voiceSubtitleStyle.background));
     if (k == "voice_subtitle_border") return NS(subtitle::ToHex(_set.voiceSubtitleStyle.border));
     if (k == "voice_subtitle_text") return NS(subtitle::ToHex(_set.voiceSubtitleStyle.text));
+    if (k == "scene_schedule") return NS(std::string(macconfig::SceneScheduleText(_mac.sceneSchedule)));
+    if (k == "unlock_animation") return NS(std::string(macconfig::UnlockAnimationText(_mac.unlockAnimation)));
     NSLog(@"settings: %@ is not a named value", key);
     return @"";
 }
@@ -463,6 +465,68 @@ static std::wstring SummaryOf(const std::vector<scenes::Period> &ps, size_t i) {
     return YES;
 }
 
+// ---- system appearance schedule
+
+- (const macconfig::AppearanceSlot &)slotFor:(BOOL)dark {
+    return dark ? _mac.darkAppearance : _mac.lightAppearance;
+}
+- (BOOL)systemIsDark { return macconfig::SystemIsDark(); }
+- (NSString *)appearanceSummary:(BOOL)dark {
+    const macconfig::AppearanceSlot &slot = [self slotFor:dark];
+    int on = 0;
+    for (const std::string &name : slot.scenes)
+        if (scenes::Resolve(name).ok) on++;
+    std::wstring s;
+    if (macconfig::SystemIsDark() == (bool)dark) s = Tr(L"当前外观 · ");
+    s += on ? W([SLSettings tr:@"%d 个场景" count:on]) : Tr(L"未启用场景");
+    return NS(s + L" · " + MusicLabel(slot.music));
+}
+- (BOOL)scene:(NSString *)scene inAppearance:(BOOL)dark {
+    const auto &list = [self slotFor:dark].scenes;
+    return std::find(list.begin(), list.end(), U(scene)) != list.end();
+}
+- (void)setScene:(NSString *)scene inAppearance:(BOOL)dark active:(BOOL)on {
+    const std::string target = U(scene);
+    const auto &cur = [self slotFor:dark].scenes;
+    std::vector<std::string> next;
+    for (const scenes::Entryv &e : settingsfile::All()) {
+        const bool has = (e.name == target) ? (bool)on : (std::find(cur.begin(), cur.end(), e.name) != cur.end());
+        if (has) next.push_back(e.name);
+    }
+    for (const std::string &name : cur) {
+        if (name == target && !on) continue;
+        if (std::find(next.begin(), next.end(), name) == next.end()) next.push_back(name);
+    }
+    _file.SetSetting(dark ? "appearance_dark_scenes" : "appearance_light_scenes", macconfig::JoinSceneList(next));
+    [self touch];
+}
+- (BOOL)appearanceUsesDefaultMusic:(BOOL)dark {
+    return scenes::TrackList([self slotFor:dark].music).empty();
+}
+- (void)setAppearanceUsesDefaultMusic:(BOOL)on dark:(BOOL)dark {
+    const std::string val = on ? std::string() : scenes::JoinTracks(scenes::TrackList(_set.bgmTrack));
+    _file.SetSetting(dark ? "appearance_dark_music" : "appearance_light_music", val);
+    [self touch];
+}
+- (NSArray<NSArray<NSString *> *> *)tracksForAppearance:(BOOL)dark {
+    const auto list = scenes::TrackList([self slotFor:dark].music);
+    NSMutableArray *out = [NSMutableArray array];
+    for (const std::string &id : AllTrackIds(list))
+        [out addObject:@[ NS(id), NS(TrackLabel(id)), NS(TrackDetail(id)) ]];
+    return out;
+}
+- (BOOL)track:(NSString *)track inAppearance:(BOOL)dark {
+    const auto list = scenes::TrackList([self slotFor:dark].music);
+    return std::find(list.begin(), list.end(), U(track)) != list.end();
+}
+- (BOOL)setTrack:(NSString *)track inAppearance:(BOOL)dark on:(BOOL)on {
+    const auto now = WithTrack(scenes::TrackList([self slotFor:dark].music), U(track), on);
+    if (now.empty()) return NO;
+    _file.SetSetting(dark ? "appearance_dark_music" : "appearance_light_music", scenes::JoinTracks(now));
+    [self touch];
+    return YES;
+}
+
 // ---- the subtitle preview
 
 // configwindow.h kPreviewClip: character A's, and one of the longer lines.
@@ -651,6 +715,12 @@ static std::wstring SummaryOf(const std::vector<scenes::Period> &ps, size_t i) {
         if (std::find(list.begin(), list.end(), id) == list.end()) continue;
         list.erase(std::remove(list.begin(), list.end(), id), list.end());
         _file.SetMusicIn(i, scenes::JoinTracks(list));
+    }
+    for (const bool dark : { false, true }) {
+        std::vector<std::string> list = scenes::TrackList([self slotFor:dark].music);
+        if (std::find(list.begin(), list.end(), id) == list.end()) continue;
+        list.erase(std::remove(list.begin(), list.end(), id), list.end());
+        _file.SetSetting(dark ? "appearance_dark_music" : "appearance_light_music", scenes::JoinTracks(list));
     }
     [self touch];
     return NS(Tr(L"已移除该曲目"));

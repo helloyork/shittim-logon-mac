@@ -40,8 +40,11 @@ struct SetupView: View {
     @State private var music = false
     @State private var result: (ok: Bool, text: String)? = nil
     @State private var recheck = 0
-    // 开始安装 can take twenty seconds (Overlay.enable's retries): said, not frozen.
+    // 开始安装 can take a while (Overlay.enableAsync's waits; 6 s for a new build measured
+    // 2026-11-30, over a minute at worst): said, not frozen. Also held while the start-up
+    // re-registration for a new build (RootView) is still running.
     @State private var installing = false
+    @State private var installStatus: String? = nil
 
     init(shown: Binding<Bool>, page: Page = .license) {
         _shown = shown
@@ -74,6 +77,9 @@ struct SetupView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             HStack {
+                if installing, let st = installStatus {
+                    Text(st).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                }
                 Spacer()
                 if installing { ProgressView().controlSize(.small).padding(.trailing, 6) }
                 if let s = secondary { Button(s.0, action: s.1).keyboardShortcut(.cancelAction).disabled(installing) }
@@ -203,7 +209,7 @@ struct SetupView: View {
     private var primaryEnabled: Bool {
         switch page {
         case .license: return accepted
-        case .check: return !installing && checks.allSatisfy { $0.ok }
+        case .check: return !installing && !store.overlayBusy && checks.allSatisfy { $0.ok }
         default: return true
         }
     }
@@ -242,10 +248,14 @@ struct SetupView: View {
             store.bool("voice_device_fallback").wrappedValue = true
         }
         installing = true
+        installStatus = nil
         // After this frame, so the button already says 正在安装….
-        DispatchQueue.main.async {
-            result = Overlay.enable()
+        Overlay.enableAsync(onStatus: { status in
+            installStatus = status
+        }) { r in
+            result = r
             installing = false
+            installStatus = nil
             page = .done
         }
     }
